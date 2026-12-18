@@ -5,6 +5,10 @@ import 'dart:typed_data';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdf/pdf.dart' show PdfPageFormat;
+import 'package:pdf/widgets.dart' as pw;
+import 'package:image/image.dart' as img;
+import 'package:printing/printing.dart';
+import 'package:archive/archive.dart';
 
 import 'pdf_models.dart';
 import 'pdf_service.dart';
@@ -12,7 +16,13 @@ import 'pdf_service_exception.dart';
 import 'libreoffice_pdf_to_word_backend.dart';
 import 'lossy_compress_service.dart';
 
+typedef _PdfRasterProvider = Stream<Uint8List> Function(Uint8List bytes, double dpi);
+
 class SyncfusionPdfService implements PdfService {
+  final _PdfRasterProvider _rasterProvider;
+
+  SyncfusionPdfService({_PdfRasterProvider? rasterProvider})
+      : _rasterProvider = rasterProvider ?? ((bytes, dpi) => Printing.raster(bytes, dpi: dpi).asyncMap((r) => r.toPng()));
   @override
   Future<PdfDocumentInfo> getInfo(String filePath) async {
     _ensureFileExists(filePath);
@@ -425,6 +435,414 @@ class SyncfusionPdfService implements PdfService {
     request.validate();
     _ensureFileExists(request.inputPath);
     return LibreOfficePdfToWordBackend.convert(request);
+  }
+
+  @override
+  Future<PdfOperationResult> watermark(WatermarkRequest request) async {
+    request.validate();
+    _ensureFileExists(request.inputPath);
+    final stopwatch = Stopwatch()..start();
+    final inputBytes = await File(request.inputPath).readAsBytes();
+    PdfDocument? doc;
+    try {
+      doc = PdfDocument(inputBytes: inputBytes);
+      final targetPages = _targetPageNumbers(request.pageRange, doc.pages.count);
+      final font = PdfStandardFont(PdfFontFamily.helvetica, request.fontSize);
+      for (var i = 0; i < doc.pages.count; i++) {
+        if (!targetPages.contains(i + 1)) {
+          continue;
+        }
+        _drawWatermarkOnPage(doc.pages[i], request, font);
+      }
+      final outBytes = await doc.save();
+      await _writeBytes(request.outputPath, outBytes);
+      stopwatch.stop();
+      return PdfOperationResult(
+        type: PdfOperationType.watermark,
+        outputPaths: [request.outputPath],
+        outputPageCount: doc.pages.count,
+        outputBytes: outBytes.length,
+        duration: stopwatch.elapsed,
+      );
+    } on PdfServiceException {
+      rethrow;
+    } on Exception catch (e) {
+      throw _mapGenericException(e, request.inputPath);
+    } finally {
+      doc?.dispose();
+    }
+  }
+
+  @override
+  Future<PdfOperationResult> addPageNumbers(PageNumberRequest request) async {
+    request.validate();
+    _ensureFileExists(request.inputPath);
+    final stopwatch = Stopwatch()..start();
+    final inputBytes = await File(request.inputPath).readAsBytes();
+    PdfDocument? doc;
+    try {
+      doc = PdfDocument(inputBytes: inputBytes);
+      final total = doc.pages.count;
+      final targetPages = _targetPageNumbers(request.pageRange, total);
+      var counter = request.startFrom;
+      for (var i = 0; i < total; i++) {
+        if (!targetPages.contains(i + 1)) {
+          continue;
+        }
+        final label = request.format
+            .replaceAll('{n}', counter.toString())
+            .replaceAll('{total}', total.toString());
+        _drawPageNumberOnPage(doc.pages[i], label, request.position);
+        counter++;
+      }
+      final outBytes = await doc.save();
+      await _writeBytes(request.outputPath, outBytes);
+      stopwatch.stop();
+      return PdfOperationResult(
+        type: PdfOperationType.addPageNumber,
+        outputPaths: [request.outputPath],
+        outputPageCount: total,
+        outputBytes: outBytes.length,
+        duration: stopwatch.elapsed,
+      );
+    } on PdfServiceException {
+      rethrow;
+    } on Exception catch (e) {
+      throw _mapGenericException(e, request.inputPath);
+    } finally {
+      doc?.dispose();
+    }
+  }
+
+  @override
+  Future<PdfOperationResult> protect(EncryptRequest request) async {
+    request.validate();
+    _ensureFileExists(request.inputPath);
+    final stopwatch = Stopwatch()..start();
+    final inputBytes = await File(request.inputPath).readAsBytes();
+    PdfDocument? doc;
+    try {
+      doc = PdfDocument(inputBytes: inputBytes);
+      final security = doc.security;
+      security.algorithm = PdfEncryptionAlgorithm.rc4x128Bit;
+      if (request.userPassword != null) {
+        security.userPassword = request.userPassword!;
+      }
+      if (request.ownerPassword != null) {
+        security.ownerPassword = request.ownerPassword!;
+      }
+      if (request.permissions.isNotEmpty) {
+        final permissions = security.permissions;
+        for (final permission in request.permissions) {
+          switch (permission) {
+            case SecurityPermission.print:
+              permissions.add(PdfPermissionsFlags.print);
+              break;
+            case SecurityPermission.editContent:
+              permissions.add(PdfPermissionsFlags.editContent);
+              break;
+            case SecurityPermission.copyContent:
+              permissions.add(PdfPermissionsFlags.copyContent);
+              break;
+            case SecurityPermission.editAnnotations:
+              permissions.add(PdfPermissionsFlags.editAnnotations);
+              break;
+            case SecurityPermission.accessibilityCopyContent:
+              permissions.add(PdfPermissionsFlags.accessibilityCopyContent);
+              break;
+            case SecurityPermission.fullQualityPrint:
+              permissions.add(PdfPermissionsFlags.fullQualityPrint);
+              break;
+            case SecurityPermission.none:
+              break;
+          }
+        }
+      }
+      final outBytes = await doc.save();
+      await _writeBytes(request.outputPath, outBytes);
+      stopwatch.stop();
+      return PdfOperationResult(
+        type: PdfOperationType.protect,
+        outputPaths: [request.outputPath],
+        outputPageCount: doc.pages.count,
+        outputBytes: outBytes.length,
+        duration: stopwatch.elapsed,
+      );
+    } on PdfServiceException {
+      rethrow;
+    } on Exception catch (e) {
+      throw _mapGenericException(e, request.inputPath);
+    } finally {
+      doc?.dispose();
+    }
+  }
+
+  @override
+  Future<PdfOperationResult> unlock(UnlockRequest request) async {
+    request.validate();
+    _ensureFileExists(request.inputPath);
+    final stopwatch = Stopwatch()..start();
+    final inputBytes = await File(request.inputPath).readAsBytes();
+    PdfDocument? doc;
+    try {
+      try {
+        doc = PdfDocument(inputBytes: inputBytes, password: request.password);
+      } catch (e) {
+        throw PdfEncryptedException(
+          'Tidak dapat membuka PDF. Periksa password.',
+          details: request.inputPath,
+          cause: e,
+        );
+      }
+      final outBytes = await doc.save();
+      await _writeBytes(request.outputPath, outBytes);
+      stopwatch.stop();
+      return PdfOperationResult(
+        type: PdfOperationType.unlock,
+        outputPaths: [request.outputPath],
+        outputPageCount: doc.pages.count,
+        outputBytes: outBytes.length,
+        duration: stopwatch.elapsed,
+      );
+    } on PdfServiceException {
+      rethrow;
+    } on Exception catch (e) {
+      throw _mapGenericException(e, request.inputPath);
+    } finally {
+      doc?.dispose();
+    }
+  }
+
+  @override
+  Future<PdfOperationResult> imagesToPdf(ImagesToPdfRequest request) async {
+    request.validate();
+    for (final path in request.imagePaths) {
+      _ensureFileExists(path);
+    }
+    final stopwatch = Stopwatch()..start();
+    try {
+      final doc = pw.Document();
+      for (final path in request.imagePaths) {
+        final bytes = Uint8List.fromList(await File(path).readAsBytes());
+        final decoded = img.decodeImage(bytes);
+        if (decoded == null) {
+          throw PdfInvalidInputException('Gagal membaca gambar.', details: path);
+        }
+        final lower = path.toLowerCase();
+        final embedded = (lower.endsWith('.jpg') || lower.endsWith('.jpeg'))
+            ? bytes
+            : Uint8List.fromList(img.encodePng(decoded));
+        final image = pw.MemoryImage(embedded);
+        doc.addPage(
+          pw.Page(
+            pageFormat: _pageFormatForImage(request, decoded),
+            build: (context) => pw.Center(
+              child: pw.Image(image, fit: _mapImageFit(request.fit)),
+            ),
+          ),
+        );
+      }
+      final outBytes = Uint8List.fromList(await doc.save());
+      await _writeBytes(request.outputPath, outBytes);
+      stopwatch.stop();
+      return PdfOperationResult(
+        type: PdfOperationType.imagesToPdf,
+        outputPaths: [request.outputPath],
+        outputPageCount: request.imagePaths.length,
+        outputBytes: outBytes.length,
+        duration: stopwatch.elapsed,
+      );
+    } on PdfServiceException {
+      rethrow;
+    } on Exception catch (e) {
+      throw _mapGenericException(e, request.imagePaths.first);
+    }
+  }
+
+  @override
+  Future<PdfOperationResult> pdfToImages(PdfToImagesRequest request) async {
+    request.validate();
+    _ensureFileExists(request.inputPath);
+    final stopwatch = Stopwatch()..start();
+    final bytes = await File(request.inputPath).readAsBytes();
+    try {
+      final infoDoc = PdfDocument(inputBytes: bytes);
+      final pageCount = infoDoc.pages.count;
+      infoDoc.dispose();
+      final targetPages = _targetPageNumbers(request.pageRange, pageCount);
+      final outDir = Directory(request.outputDir);
+      await outDir.create(recursive: true);
+      final prefix =
+          request.fileNamePrefix ?? _baseNameWithoutExtension(request.inputPath);
+      final outputs = <String>[];
+      var index = 0;
+      await for (final pngBytes in _rasterProvider(bytes, request.dpi.toDouble())) {
+        index++;
+        if (!targetPages.contains(index)) {
+          continue;
+        }
+        final ext = request.format == PdfImageFormat.png ? 'png' : 'jpg';
+        final outPath = p.join(request.outputDir, '${prefix}_$index.$ext');
+        final png = Uint8List.fromList(pngBytes);
+        if (request.format == PdfImageFormat.png) {
+          await File(outPath).writeAsBytes(png, flush: true);
+        } else {
+          final decoded = img.decodePng(png);
+          if (decoded == null) {
+            throw PdfEngineException(
+              'Gagal mendekode raster PNG.',
+              details: outPath,
+            );
+          }
+          final jpeg = img.encodeJpg(decoded, quality: request.jpegQuality);
+          await File(outPath).writeAsBytes(jpeg, flush: true);
+        }
+        outputs.add(outPath);
+      }
+      if (request.zip) {
+        final archive = Archive();
+        for (final outPath in outputs) {
+          final data = await File(outPath).readAsBytes();
+          archive.addFile(ArchiveFile(p.basename(outPath), data.length, data));
+        }
+        final zipBytes = ZipEncoder().encode(archive);
+        final zipPath =
+            request.zipPath ?? p.join(request.outputDir, '$prefix.zip');
+        await File(zipPath).writeAsBytes(zipBytes, flush: true);
+        outputs.add(zipPath);
+      }
+      stopwatch.stop();
+      return PdfOperationResult(
+        type: PdfOperationType.pdfToImages,
+        outputPaths: outputs,
+        inputPageCount: pageCount,
+        outputPageCount: outputs.length,
+        duration: stopwatch.elapsed,
+      );
+    } on PdfServiceException {
+      rethrow;
+    } on Exception catch (e) {
+      throw _mapGenericException(e, request.inputPath);
+    }
+  }
+
+  PdfPageFormat _pageFormatForImage(ImagesToPdfRequest request, img.Image image) {
+    switch (request.pageSize) {
+      case ImagePageSize.original:
+        final scale = 72.0 / request.dpi;
+        return PdfPageFormat(image.width * scale, image.height * scale);
+      case ImagePageSize.a4:
+        return PdfPageFormat.a4;
+    }
+  }
+
+  pw.BoxFit _mapImageFit(ImageFitMode fit) {
+    switch (fit) {
+      case ImageFitMode.contain:
+        return pw.BoxFit.contain;
+      case ImageFitMode.cover:
+        return pw.BoxFit.cover;
+      case ImageFitMode.fill:
+        return pw.BoxFit.fill;
+    }
+  }
+
+  Set<int> _targetPageNumbers(List<int>? pageRange, int pageCount) {
+    if (pageRange == null) {
+      return {for (var i = 1; i <= pageCount; i++) i};
+    }
+    return pageRange.toSet();
+  }
+
+  void _drawWatermarkOnPage(PdfPage page, WatermarkRequest request, PdfFont font) {
+    final size = page.size;
+    final margin = size.width < 200 ? 10.0 : 36.0;
+    final int alpha = (request.opacity * 255).round();
+    final PdfBrush brush = PdfSolidBrush(PdfColor(0, 0, 0, alpha));
+    switch (request.position) {
+      case WatermarkPosition.top:
+        page.graphics.drawString(
+          request.text,
+          font,
+          brush: brush,
+          bounds:
+              Rect.fromLTWH(margin, margin, size.width - margin * 2, request.fontSize),
+          format: PdfStringFormat(alignment: PdfTextAlignment.left),
+        );
+        break;
+      case WatermarkPosition.bottom:
+        page.graphics.drawString(
+          request.text,
+          font,
+          brush: brush,
+          bounds: Rect.fromLTWH(
+              margin, size.height - margin - request.fontSize, size.width - margin * 2, request.fontSize),
+          format: PdfStringFormat(alignment: PdfTextAlignment.left),
+        );
+        break;
+      case WatermarkPosition.center:
+        page.graphics.drawString(
+          request.text,
+          font,
+          brush: brush,
+          bounds: Rect.fromLTWH(
+              margin, (size.height - request.fontSize) / 2, size.width - margin * 2, request.fontSize),
+          format: PdfStringFormat(alignment: PdfTextAlignment.center),
+        );
+        break;
+      case WatermarkPosition.diagonal:
+        final state = page.graphics.save();
+        page.graphics.rotateTransform(-45);
+        page.graphics.drawString(
+          request.text,
+          font,
+          brush: brush,
+          bounds: Rect.fromLTWH(0, 0, size.width, request.fontSize),
+          format: PdfStringFormat(alignment: PdfTextAlignment.center),
+        );
+        page.graphics.restore(state);
+        break;
+    }
+  }
+
+  void _drawPageNumberOnPage(PdfPage page, String label, PageNumberPosition position) {
+    final size = page.size;
+    final margin = size.width < 200 ? 10.0 : 36.0;
+    final PdfFont font = PdfStandardFont(PdfFontFamily.helvetica, 10.0);
+    final PdfBrush brush = PdfSolidBrush(PdfColor(0, 0, 0));
+    final bool isLeft = position == PageNumberPosition.headerLeft ||
+        position == PageNumberPosition.footerLeft;
+    final bool isCenter = position == PageNumberPosition.headerCenter ||
+        position == PageNumberPosition.footerCenter;
+    final double y;
+    switch (position) {
+      case PageNumberPosition.headerLeft:
+      case PageNumberPosition.headerCenter:
+      case PageNumberPosition.headerRight:
+        y = margin;
+        break;
+      default:
+        y = size.height - margin - 10.0;
+    }
+    Rect bounds;
+    PdfTextAlignment alignment;
+    if (isLeft) {
+      bounds = Rect.fromLTWH(margin, y, size.width - margin * 2, 10.0);
+      alignment = PdfTextAlignment.left;
+    } else if (isCenter) {
+      bounds = Rect.fromLTWH(margin, y, size.width - margin * 2, 10.0);
+      alignment = PdfTextAlignment.center;
+    } else {
+      bounds = Rect.fromLTWH(margin, y, size.width - margin, 10.0);
+      alignment = PdfTextAlignment.right;
+    }
+    page.graphics.drawString(
+      label,
+      font,
+      brush: brush,
+      bounds: bounds,
+      format: PdfStringFormat(alignment: alignment),
+    );
   }
 
   List<PdfCompressionLevel> _compressionLevelsFor(CompressionLevel level) {

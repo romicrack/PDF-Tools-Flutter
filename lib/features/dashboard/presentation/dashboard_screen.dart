@@ -162,6 +162,13 @@ class HomeTab extends StatelessWidget {
                     onTap: onGoTools,
                   ),
                   _HomeCard(
+                    icon: Icons.delete_sweep,
+                    color: Colors.red,
+                    title: 'Hapus/Ekstrak Halaman',
+                    subtitle: 'Hapus atau ekstrak halaman pilihan ke PDF baru.',
+                    onTap: onGoTools,
+                  ),
+                  _HomeCard(
                     icon: Icons.description,
                     color: Colors.green,
                     title: 'PDF ke Word (Beta)',
@@ -301,7 +308,7 @@ class _ToolsTabState extends State<ToolsTab>
   @override
   void initState() {
     super.initState();
-    _tab = TabController(length: 6, vsync: this);
+    _tab = TabController(length: 9, vsync: this);
   }
 
   @override
@@ -334,6 +341,7 @@ class _ToolsTabState extends State<ToolsTab>
             Tab(icon: Icon(Icons.compress), text: 'Compress PDF'),
             Tab(icon: Icon(Icons.rotate_right), text: 'Rotate PDF'),
             Tab(icon: Icon(Icons.reorder), text: 'Reorder Pages'),
+            Tab(icon: Icon(Icons.delete_sweep), text: 'Hapus/Ekstrak Halaman'),
             Tab(icon: Icon(Icons.description), text: 'PDF ke Word (Beta)'),
           ],
         ),
@@ -347,6 +355,7 @@ class _ToolsTabState extends State<ToolsTab>
               CompressTool(),
               RotateTool(),
               ReorderTool(),
+              PagesEditTool(),
               PdfToWordTool(),
             ],
           ),
@@ -1502,6 +1511,285 @@ class _ReorderToolState extends State<ReorderTool> {
   }
 }
 
+class PagesEditTool extends StatefulWidget {
+  const PagesEditTool({super.key});
+  @override
+  State<PagesEditTool> createState() => _PagesEditToolState();
+}
+
+class _PagesEditToolState extends State<PagesEditTool> {
+  FileItem? _file;
+  bool _dragging = false;
+  bool _running = false;
+  String _mode = 'delete'; // delete | extract
+  String? _message;
+  bool _error = false;
+  String? _outPath;
+  final _pagesCtrl = TextEditingController(text: '2,5,7-9');
+
+  @override
+  void dispose() {
+    _pagesCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pick() async {
+    final picked = await pickPdfFiles();
+    if (picked.isNotEmpty) {
+      setState(() {
+        _file = picked.first;
+        _outPath = null;
+        _message = null;
+      });
+    }
+  }
+
+  void _onDrop(DropDoneDetails d) {
+    final path = d.files
+        .map((f) => f.path)
+        .firstWhere((x) => x.toLowerCase().endsWith('.pdf'), orElse: () => '');
+    if (path.isEmpty) return;
+    final f = File(path);
+    setState(() {
+      _dragging = false;
+      _file = FileItem(path, f.existsSync() ? f.lengthSync() : 0);
+      _outPath = null;
+      _message = null;
+    });
+  }
+
+  List<int> _expand(String input, int maxPage) {
+    final seen = <int>{};
+    final out = <int>[];
+    void add(int p) {
+      if (p >= 1 && p <= maxPage && seen.add(p)) out.add(p);
+    }
+
+    for (final part in input.split(',')) {
+      final t = part.trim();
+      if (t.isEmpty) continue;
+      if (t.contains('-')) {
+        final bits = t.split('-');
+        final start = int.tryParse(bits[0].trim()) ?? 0;
+        final end = int.tryParse(bits[1].trim()) ?? start;
+        for (var i = start; i <= end; i++) {
+          add(i);
+        }
+      } else {
+        add(int.tryParse(t) ?? 0);
+      }
+    }
+    return out;
+  }
+
+  Future<void> _run() async {
+    if (_file == null) {
+      setState(() {
+        _message = 'Pilih satu file PDF.';
+        _error = true;
+      });
+      return;
+    }
+    setState(() {
+      _running = true;
+      _message = null;
+      _error = false;
+      _outPath = null;
+    });
+    final repo = context.read<JobRepository>();
+    JobRecord? job;
+    int? id;
+    try {
+      final service = PdfServiceProvider.createDefault();
+      final info = await service.getInfo(_file!.path);
+      final total = info.pageCount;
+      final wanted = _expand(_pagesCtrl.text, total);
+      final wantedSet = wanted.toSet();
+      final newOrder = _mode == 'delete'
+          ? [for (var i = 1; i <= total; i++) if (!wantedSet.contains(i)) i]
+          : wanted;
+      if (newOrder.isEmpty) {
+        setState(() {
+          _message = _mode == 'delete'
+              ? 'Semua halaman dihapus; hasil tidak boleh kosong. Kurangi halaman yang dihapus.'
+              : 'Masukkan halaman yang akan diekstrak (mis. 2,5,7-9).';
+          _error = true;
+        });
+        return;
+      }
+      job = JobRecord(
+        type: _mode == 'delete' ? 'delete_pages' : 'extract_pages',
+        status: 'running',
+        inputPaths: [_file!.path],
+        options: {'mode': _mode, 'pages': _pagesCtrl.text},
+        createdAt: DateTime.now(),
+        startedAt: DateTime.now(),
+        progress: 0.3,
+      );
+      id = await repo.insertJob(job);
+      final outPath = p.join(
+        await defaultOutputDir(),
+        '${p.basenameWithoutExtension(_file!.path)}'
+        '${_mode == 'delete' ? '_deleted' : '_extract'}'
+        '_${DateTime.now().millisecondsSinceEpoch}.pdf',
+      );
+      await service.reorder(
+        ReorderRequest(
+          inputPath: _file!.path,
+          outputPath: outPath,
+          newOrder: newOrder,
+        ),
+      );
+      await repo.updateJob(
+        job.copyWith(
+          id: id,
+          status: 'done',
+          outputPaths: [outPath],
+          progress: 1,
+          finishedAt: DateTime.now(),
+        ),
+      );
+      setState(() {
+        _outPath = outPath;
+        _message = '${_mode == 'delete' ? 'Hapus' : 'Ekstrak'} ${newOrder.length} halaman -> $outPath';
+        _error = false;
+      });
+    } catch (e) {
+      if (job != null) {
+        await repo.updateJob(
+          job.copyWith(
+            id: id,
+            status: 'failed',
+            errorMessage: '$e',
+            progress: 0,
+            finishedAt: DateTime.now(),
+          ),
+        );
+      }
+      setState(() {
+        _message = 'Gagal: $e';
+        _error = true;
+      });
+    } finally {
+      if (mounted) setState(() => _running = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final delete = _mode == 'delete';
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Hapus halaman atau ekstrak halaman terpilih ke PDF baru.'),
+          const SizedBox(height: 12),
+          DropTarget(
+            onDragEntered: (_) => setState(() => _dragging = true),
+            onDragExited: (_) => setState(() => _dragging = false),
+            onDragDone: _onDrop,
+            child: Container(
+              height: 100,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: _dragging
+                    ? (delete ? Colors.red : Colors.teal).withValues(alpha: 0.08)
+                    : Colors.grey.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _dragging
+                      ? (delete ? Colors.red : Colors.teal)
+                      : Colors.grey.shade300,
+                ),
+              ),
+              child: Center(
+                child: Text(
+                  _file == null
+                      ? 'Drag & drop 1 PDF di sini atau klik Pilih File'
+                      : 'Dipilih: ${_file!.name} (${fmtBytes(_file!.bytes)})',
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.icon(
+                onPressed: _running ? null : _pick,
+                icon: const Icon(Icons.upload_file),
+                label: const Text('Pilih File PDF'),
+              ),
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'delete', label: Text('Hapus')),
+                  ButtonSegment(value: 'extract', label: Text('Ekstrak')),
+                ],
+                selected: {_mode},
+                onSelectionChanged:
+                    _running ? null : (s) => setState(() => _mode = s.first),
+              ),
+              SizedBox(
+                width: 260,
+                child: TextField(
+                  controller: _pagesCtrl,
+                  decoration: InputDecoration(
+                    labelText: delete
+                        ? 'Halaman yang dihapus (mis. 2,5,7-9)'
+                        : 'Halaman yang diekstrak (mis. 2,5,7-9)',
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: _running || _file == null ? null : _run,
+                icon: Icon(delete ? Icons.delete_sweep : Icons.content_cut),
+                label: Text(delete ? 'Hapus Halaman' : 'Ekstrak Halaman'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (_running) const LinearProgressIndicator(),
+          if (_message != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    _error ? Icons.error_outline : Icons.check_circle_outline,
+                    color: _error ? Colors.red : Colors.green[800],
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _message!,
+                      style: TextStyle(color: _error ? Colors.red : Colors.green[800]),
+                    ),
+                  ),
+                  if (!_error && _outPath != null)
+                    TextButton(
+                      onPressed: () => OpenFilex.open(_outPath!),
+                      child: const Text('Buka file'),
+                    ),
+                ],
+              ),
+            ),
+          const Spacer(),
+          const Text(
+            'Format: nomor halaman dipisah koma, rentang dengan - (mis. 2,5,7-9). '
+            'Hapus: halaman lainnya dipertahankan. Ekstrak: hanya halaman terpilih yang masuk PDF baru.',
+            style: TextStyle(color: Colors.grey),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class PdfToWordTool extends StatefulWidget {
   const PdfToWordTool({super.key});
   @override
@@ -1851,6 +2139,10 @@ class _HistoryTabState extends State<HistoryTab> {
         return 'Merge';
       case 'split':
         return 'Split';
+      case 'delete_pages':
+        return 'Hapus Halaman';
+      case 'extract_pages':
+        return 'Ekstrak Halaman';
       case 'pdf_to_word':
         return 'PDF ke Word';
       default:

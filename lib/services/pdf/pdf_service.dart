@@ -8,4 +8,10 @@ abstract class PdfService {
   Future<PdfOperationResult> reorder(ReorderRequest request);
   Future<PdfOperationResult> compress(CompressRequest request);
   Future<PdfOperationResult> convertToDocx(ConvertToDocxRequest request);
+  Future<PdfOperationResult> watermark(WatermarkRequest request);
+  Future<PdfOperationResult> addPageNumbers(PageNumberRequest request);
+  Future<PdfOperationResult> protect(EncryptRequest request);
+  Future<PdfOperationResult> unlock(UnlockRequest request);
+  Future<PdfOperationResult> imagesToPdf(ImagesToPdfRequest request);
+  Future<PdfOperationResult> pdfToImages(PdfToImagesRequest request);
 }

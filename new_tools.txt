@@ -1,0 +1,1131 @@
+class WatermarkTool extends StatefulWidget {
+  const WatermarkTool({super.key});
+  @override
+  State<WatermarkTool> createState() => _WatermarkToolState();
+}
+
+class _WatermarkToolState extends State<WatermarkTool> {
+  FileItem? _file;
+  bool _dragging = false;
+  bool _running = false;
+  String? _message;
+  bool _error = false;
+  bool _pending = false;
+  String? _outPath;
+  final _textCtrl = TextEditingController(text: 'RAHASIA');
+  final _fontSizeCtrl = TextEditingController(text: '48');
+  final _rangeCtrl = TextEditingController();
+  WatermarkPosition _position = WatermarkPosition.diagonal;
+  double _opacity = 0.3;
+
+  @override
+  void dispose() {
+    _textCtrl.dispose();
+    _fontSizeCtrl.dispose();
+    _rangeCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pick() async {
+    final picked = await pickPdfFiles();
+    if (picked.isNotEmpty) {
+      setState(() {
+        _file = picked.first;
+        _message = null;
+        _outPath = null;
+      });
+    }
+  }
+
+  void _onDrop(DropDoneDetails d) {
+    final path = d.files
+        .map((f) => f.path)
+        .firstWhere((x) => x.toLowerCase().endsWith('.pdf'), orElse: () => '');
+    if (path.isEmpty) return;
+    final f = File(path);
+    setState(() {
+      _dragging = false;
+      _file = FileItem(path, f.existsSync() ? f.lengthSync() : 0);
+      _message = null;
+      _outPath = null;
+    });
+  }
+
+  List<int>? _pages() {
+    final t = _rangeCtrl.text.trim();
+    if (t.isEmpty) return null;
+    final seen = <int>{};
+    final out = <int>[];
+    for (final part in t.split(',')) {
+      final s = part.trim();
+      if (s.isEmpty) continue;
+      if (s.contains('-')) {
+        final b = s.split('-');
+        final a = int.tryParse(b[0].trim()) ?? 0;
+        final c = b.length > 1 ? (int.tryParse(b[1].trim()) ?? a) : a;
+        for (var i = a; i <= c; i++) {
+          if (i >= 1 && seen.add(i)) out.add(i);
+        }
+      } else {
+        final n = int.tryParse(s) ?? 0;
+        if (n >= 1 && seen.add(n)) out.add(n);
+      }
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  Future<void> _run() async {
+    if (_file == null) {
+      setState(() {
+        _message = 'Pilih satu file PDF.';
+        _error = true;
+      });
+      return;
+    }
+    if (_textCtrl.text.trim().isEmpty) {
+      setState(() {
+        _message = 'Teks watermark tidak boleh kosong.';
+        _error = true;
+      });
+      return;
+    }
+    final fontSize = double.tryParse(_fontSizeCtrl.text) ?? 0;
+    if (fontSize <= 0) {
+      setState(() {
+        _message = 'Font size harus angka > 0.';
+        _error = true;
+      });
+      return;
+    }
+    setState(() {
+      _running = true;
+      _message = null;
+      _error = false;
+      _pending = false;
+      _outPath = null;
+    });
+    final repo = context.read<JobRepository>();
+    JobRecord? job;
+    int? id;
+    try {
+      final service = PdfServiceProvider.createDefault();
+      job = JobRecord(
+        type: 'watermark',
+        status: 'running',
+        inputPaths: [_file!.path],
+        options: {
+          'text': _textCtrl.text.trim(),
+          'position': _position.name,
+          'opacity': _opacity.toString(),
+          'fontSize': fontSize.toString(),
+          'pageRange': _rangeCtrl.text.trim(),
+        },
+        createdAt: DateTime.now(),
+        startedAt: DateTime.now(),
+        progress: 0.3,
+      );
+      id = await repo.insertJob(job);
+      final outPath = p.join(
+        await defaultOutputDir(),
+        '${p.basenameWithoutExtension(_file!.path)}_watermark_${DateTime.now().millisecondsSinceEpoch}.pdf',
+      );
+      await service.watermark(
+        WatermarkRequest(
+          inputPath: _file!.path,
+          outputPath: outPath,
+          text: _textCtrl.text.trim(),
+          position: _position,
+          opacity: _opacity,
+          fontSize: fontSize,
+          pageRange: _pages(),
+        ),
+      );
+      await repo.updateJob(
+        job.copyWith(
+          id: id,
+          status: 'done',
+          outputPaths: [outPath],
+          progress: 1,
+          finishedAt: DateTime.now(),
+        ),
+      );
+      setState(() {
+        _outPath = outPath;
+        _message = 'Watermark ditambahkan -> $outPath';
+      });
+    } on PdfUnsupportedException catch (e) {
+      if (job != null) {
+        await repo.updateJob(
+          job.copyWith(
+            id: id,
+            status: 'failed',
+            errorMessage: 'Backend belum siap: ${e.message}',
+            progress: 0,
+            finishedAt: DateTime.now(),
+          ),
+        );
+      }
+      setState(() {
+        _pending = true;
+        _message = 'Menunggu backend: ${e.message} Form sudah siap; fitur aktif setelah implementasi backend selesai.';
+      });
+    } catch (e) {
+      if (job != null) {
+        await repo.updateJob(
+          job.copyWith(
+            id: id,
+            status: 'failed',
+            errorMessage: '$e',
+            progress: 0,
+            finishedAt: DateTime.now(),
+          ),
+        );
+      }
+      setState(() {
+        _message = 'Gagal: $e';
+        _error = true;
+      });
+    } finally {
+      if (mounted) setState(() => _running = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final previewSize =
+        (double.tryParse(_fontSizeCtrl.text) ?? 48) > 64
+            ? 64.0
+            : (double.tryParse(_fontSizeCtrl.text) ?? 48);
+    final text = _textCtrl.text.isEmpty ? 'RAHASIA' : _textCtrl.text;
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Tambah watermark teks ke halaman PDF.'),
+          const SizedBox(height: 12),
+          DropTarget(
+            onDragEntered: (_) => setState(() => _dragging = true),
+            onDragExited: (_) => setState(() => _dragging = false),
+            onDragDone: _onDrop,
+            child: Container(
+              height: 80,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: _dragging
+                    ? Colors.teal.withValues(alpha: 0.08)
+                    : Colors.grey.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _dragging ? Colors.teal : Colors.grey.shade300,
+                ),
+              ),
+              child: Center(
+                child: Text(
+                  _file == null
+                      ? 'Drag & drop 1 PDF di sini atau klik Pilih File'
+                      : 'Dipilih: ${_file!.name} (${fmtBytes(_file!.bytes)})',
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.icon(
+                onPressed: _running ? null : _pick,
+                icon: const Icon(Icons.upload_file),
+                label: const Text('Pilih File PDF'),
+              ),
+              SizedBox(
+                width: 220,
+                child: TextField(
+                  controller: _textCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Teks watermark',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              DropdownButton<WatermarkPosition>(
+                value: _position,
+                onChanged: _running
+                    ? null
+                    : (v) => setState(() => _position = v ?? _position),
+                items: const [
+                  DropdownMenuItem(value: WatermarkPosition.top, child: Text('Atas')),
+                  DropdownMenuItem(value: WatermarkPosition.center, child: Text('Tengah')),
+                  DropdownMenuItem(value: WatermarkPosition.bottom, child: Text('Bawah')),
+                  DropdownMenuItem(value: WatermarkPosition.diagonal, child: Text('Diagonal')),
+                ],
+              ),
+              SizedBox(
+                width: 180,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Opacity ${(_opacity * 100).round()}%', style: const TextStyle(fontSize: 12)),
+                    Slider(
+                      value: _opacity,
+                      min: 0,
+                      max: 1,
+                      onChanged: _running ? null : (v) => setState(() => _opacity = v),
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(
+                width: 90,
+                child: TextField(
+                  controller: _fontSizeCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Ukuran font',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 150,
+                child: TextField(
+                  controller: _rangeCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Halaman (opsional)',
+                    hintText: 'mis. 1-3',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: _running || _file == null ? null : _run,
+                icon: const Icon(Icons.water_drop),
+                label: const Text('Tambah Watermark'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Container(
+            height: 90,
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: Colors.grey.shade100,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.grey.shade300),
+            ),
+            child: Align(
+              alignment: switch (_position) {
+                WatermarkPosition.top => Alignment.topCenter,
+                WatermarkPosition.bottom => Alignment.bottomCenter,
+                _ => Alignment.center,
+              },
+              child: Transform.rotate(
+                angle: _position == WatermarkPosition.diagonal ? -0.5 : 0,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    text,
+                    style: TextStyle(
+                      fontSize: previewSize,
+                      color: Colors.blue.withValues(alpha: _opacity),
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (_running) const LinearProgressIndicator(),
+          if (_message != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    _error
+                        ? Icons.error_outline
+                        : (_pending
+                            ? Icons.hourglass_bottom
+                            : Icons.check_circle_outline),
+                    color: _error
+                        ? Colors.red
+                        : (_pending ? Colors.orange : Colors.green[800]),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _message!,
+                      style: TextStyle(
+                        color: _error
+                            ? Colors.red
+                            : (_pending ? Colors.orange : Colors.green[800]),
+                      ),
+                    ),
+                  ),
+                  if (!_error && _outPath != null)
+                    TextButton(
+                      onPressed: () => OpenFilex.open(_outPath!),
+                      child: const Text('Buka file'),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class PageNumberTool extends StatefulWidget {
+  const PageNumberTool({super.key});
+  @override
+  State<PageNumberTool> createState() => _PageNumberToolState();
+}
+
+class _PageNumberToolState extends State<PageNumberTool> {
+  FileItem? _file;
+  bool _dragging = false;
+  bool _running = false;
+  String? _message;
+  bool _error = false;
+  bool _pending = false;
+  String? _outPath;
+  final _formatCtrl = TextEditingController(text: 'Hal {n} / {total}');
+  final _startCtrl = TextEditingController(text: '1');
+  final _rangeCtrl = TextEditingController();
+  PageNumberPosition _position = PageNumberPosition.footerCenter;
+
+  @override
+  void dispose() {
+    _formatCtrl.dispose();
+    _startCtrl.dispose();
+    _rangeCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pick() async {
+    final picked = await pickPdfFiles();
+    if (picked.isNotEmpty) {
+      setState(() {
+        _file = picked.first;
+        _message = null;
+        _outPath = null;
+      });
+    }
+  }
+
+  void _onDrop(DropDoneDetails d) {
+    final path = d.files
+        .map((f) => f.path)
+        .firstWhere((x) => x.toLowerCase().endsWith('.pdf'), orElse: () => '');
+    if (path.isEmpty) return;
+    final f = File(path);
+    setState(() {
+      _dragging = false;
+      _file = FileItem(path, f.existsSync() ? f.lengthSync() : 0);
+      _message = null;
+      _outPath = null;
+    });
+  }
+
+  List<int>? _pages() {
+    final t = _rangeCtrl.text.trim();
+    if (t.isEmpty) return null;
+    final seen = <int>{};
+    final out = <int>[];
+    for (final part in t.split(',')) {
+      final s = part.trim();
+      if (s.isEmpty) continue;
+      if (s.contains('-')) {
+        final b = s.split('-');
+        final a = int.tryParse(b[0].trim()) ?? 0;
+        final c = b.length > 1 ? (int.tryParse(b[1].trim()) ?? a) : a;
+        for (var i = a; i <= c; i++) {
+          if (i >= 1 && seen.add(i)) out.add(i);
+        }
+      } else {
+        final n = int.tryParse(s) ?? 0;
+        if (n >= 1 && seen.add(n)) out.add(n);
+      }
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  Future<void> _run() async {
+    if (_file == null) {
+      setState(() {
+        _message = 'Pilih satu file PDF.';
+        _error = true;
+      });
+      return;
+    }
+    final format = _formatCtrl.text;
+    if (!format.contains('{n}') || !format.contains('{total}')) {
+      setState(() {
+        _message = 'Format harus mengandung {n} dan {total}.';
+        _error = true;
+      });
+      return;
+    }
+    final startFrom = int.tryParse(_startCtrl.text.trim()) ?? 0;
+    if (startFrom < 1) {
+      setState(() {
+        _message = 'Mulai dari halaman harus >= 1.';
+        _error = true;
+      });
+      return;
+    }
+    setState(() {
+      _running = true;
+      _message = null;
+      _error = false;
+      _pending = false;
+      _outPath = null;
+    });
+    final repo = context.read<JobRepository>();
+    JobRecord? job;
+    int? id;
+    try {
+      final service = PdfServiceProvider.createDefault();
+      job = JobRecord(
+        type: 'page_numbers',
+        status: 'running',
+        inputPaths: [_file!.path],
+        options: {
+          'format': format,
+          'position': _position.name,
+          'startFrom': startFrom.toString(),
+          'pageRange': _rangeCtrl.text.trim(),
+        },
+        createdAt: DateTime.now(),
+        startedAt: DateTime.now(),
+        progress: 0.3,
+      );
+      id = await repo.insertJob(job);
+      final outPath = p.join(
+        await defaultOutputDir(),
+        '${p.basenameWithoutExtension(_file!.path)}_pages_${DateTime.now().millisecondsSinceEpoch}.pdf',
+      );
+      await service.addPageNumbers(
+        PageNumberRequest(
+          inputPath: _file!.path,
+          outputPath: outPath,
+          format: format,
+          position: _position,
+          startFrom: startFrom,
+          pageRange: _pages(),
+        ),
+      );
+      await repo.updateJob(
+        job.copyWith(
+          id: id,
+          status: 'done',
+          outputPaths: [outPath],
+          progress: 1,
+          finishedAt: DateTime.now(),
+        ),
+      );
+      setState(() {
+        _outPath = outPath;
+        _message = 'Nomor halaman ditambahkan -> $outPath';
+      });
+    } on PdfUnsupportedException catch (e) {
+      if (job != null) {
+        await repo.updateJob(
+          job.copyWith(
+            id: id,
+            status: 'failed',
+            errorMessage: 'Backend belum siap: ${e.message}',
+            progress: 0,
+            finishedAt: DateTime.now(),
+          ),
+        );
+      }
+      setState(() {
+        _pending = true;
+        _message = 'Menunggu backend: ${e.message} Form sudah siap; fitur aktif setelah implementasi backend selesai.';
+      });
+    } catch (e) {
+      if (job != null) {
+        await repo.updateJob(
+          job.copyWith(
+            id: id,
+            status: 'failed',
+            errorMessage: '$e',
+            progress: 0,
+            finishedAt: DateTime.now(),
+          ),
+        );
+      }
+      setState(() {
+        _message = 'Gagal: $e';
+        _error = true;
+      });
+    } finally {
+      if (mounted) setState(() => _running = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Tambah nomor halaman ke PDF.'),
+          const SizedBox(height: 12),
+          DropTarget(
+            onDragEntered: (_) => setState(() => _dragging = true),
+            onDragExited: (_) => setState(() => _dragging = false),
+            onDragDone: _onDrop,
+            child: Container(
+              height: 80,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: _dragging
+                    ? Colors.teal.withValues(alpha: 0.08)
+                    : Colors.grey.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _dragging ? Colors.teal : Colors.grey.shade300,
+                ),
+              ),
+              child: Center(
+                child: Text(
+                  _file == null
+                      ? 'Drag & drop 1 PDF di sini atau klik Pilih File'
+                      : 'Dipilih: ${_file!.name} (${fmtBytes(_file!.bytes)})',
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.icon(
+                onPressed: _running ? null : _pick,
+                icon: const Icon(Icons.upload_file),
+                label: const Text('Pilih File PDF'),
+              ),
+              SizedBox(
+                width: 220,
+                child: TextField(
+                  controller: _formatCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Format (mis. "Hal {n} / {total}")',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 90,
+                child: TextField(
+                  controller: _startCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Mulai dari',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 150,
+                child: TextField(
+                  controller: _rangeCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Halaman (opsional)',
+                    hintText: 'mis. 1-3',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: _running || _file == null ? null : _run,
+                icon: const Icon(Icons.numbers),
+                label: const Text('Tambah Nomor'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (_running) const LinearProgressIndicator(),
+          if (_message != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    _error
+                        ? Icons.error_outline
+                        : (_pending
+                            ? Icons.hourglass_bottom
+                            : Icons.check_circle_outline),
+                    color: _error
+                        ? Colors.red
+                        : (_pending ? Colors.orange : Colors.green[800]),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _message!,
+                      style: TextStyle(
+                        color: _error
+                            ? Colors.red
+                            : (_pending ? Colors.orange : Colors.green[800]),
+                      ),
+                    ),
+                  ),
+                  if (!_error && _outPath != null)
+                    TextButton(
+                      onPressed: () => OpenFilex.open(_outPath!),
+                      child: const Text('Buka file'),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class ProtectUnlockTool extends StatefulWidget {
+  const ProtectUnlockTool({super.key});
+  @override
+  State<ProtectUnlockTool> createState() => _ProtectUnlockToolState();
+}
+
+class _ProtectUnlockToolState extends State<ProtectUnlockTool> {
+  FileItem? _file;
+  bool _dragging = false;
+  bool _running = false;
+  String? _message;
+  bool _error = false;
+  bool _pending = false;
+  String? _outPath;
+  final _passwordCtrl = TextEditingController();
+  bool _isProtect = true;
+  String _permission = 'print|copy';
+
+  @override
+  void dispose() {
+    _passwordCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pick() async {
+    final picked = await pickPdfFiles();
+    if (picked.isNotEmpty) {
+      setState(() {
+        _file = picked.first;
+        _message = null;
+        _outPath = null;
+      });
+    }
+  }
+
+  void _onDrop(DropDoneDetails d) {
+    final path = d.files
+        .map((f) => f.path)
+        .firstWhere((x) => x.toLowerCase().endsWith('.pdf'), orElse: () => '');
+    if (path.isEmpty) return;
+    final f = File(path);
+    setState(() {
+      _dragging = false;
+      _file = FileItem(path, f.existsSync() ? f.lengthSync() : 0);
+      _message = null;
+      _outPath = null;
+    });
+  }
+
+  Future<void> _run() async {
+    if (_file == null) {
+      setState(() {
+        _message = 'Pilih satu file PDF.';
+        _error = true;
+      });
+      return;
+    }
+    final pw = _passwordCtrl.text.trim();
+    if (pw.isEmpty) {
+      setState(() {
+        _message = 'Password tidak boleh kosong.';
+        _error = true;
+      });
+      return;
+    }
+    setState(() {
+      _running = true;
+      _message = null;
+      _error = false;
+      _pending = false;
+      _outPath = null;
+    });
+    final repo = context.read<JobRepository>();
+    JobRecord? job;
+    int? id;
+    try {
+      final service = PdfServiceProvider.createDefault();
+      job = JobRecord(
+        type: _isProtect ? 'protect' : 'unlock',
+        status: 'running',
+        inputPaths: [_file!.path],
+        options: {
+          'password': pw,
+          'permission': _permission,
+        },
+        createdAt: DateTime.now(),
+        startedAt: DateTime.now(),
+        progress: 0.3,
+      );
+      id = await repo.insertJob(job);
+      final outPath = p.join(
+        await defaultOutputDir(),
+        '${p.basenameWithoutExtension(_file!.path)}_${_isProtect ? 'protected' : 'unlocked'}_${DateTime.now().millisecondsSinceEpoch}.pdf',
+      );
+      if (_isProtect) {
+        await service.protect(
+          EncryptRequest(
+            inputPath: _file!.path,
+            outputPath: outPath,
+            userPassword: pw,
+            ownerPassword: pw,
+            permissions: _permission,
+          ),
+        );
+      } else {
+        await service.unlock(
+          EncryptRequest(
+            inputPath: _file!.path,
+            outputPath: outPath,
+            userPassword: pw,
+            ownerPassword: pw,
+          ),
+        );
+      }
+      await repo.updateJob(
+        job.copyWith(
+          id: id,
+          status: 'done',
+          outputPaths: [outPath],
+          progress: 1,
+          finishedAt: DateTime.now(),
+        ),
+      );
+      setState(() {
+        _outPath = outPath;
+        _message = _isProtect
+            ? 'PDF terproteksi -> $outPath'
+            : 'PDF dibuka -> $outPath';
+      });
+    } on PdfUnsupportedException catch (e) {
+      if (job != null) {
+        await repo.updateJob(
+          job.copyWith(
+            id: id,
+            status: 'failed',
+            errorMessage: 'Backend belum siap: ${e.message}',
+            progress: 0,
+            finishedAt: DateTime.now(),
+          ),
+        );
+      }
+      setState(() {
+        _pending = true;
+        _message = 'Menunggu backend: ${e.message} Form sudah siap; fitur aktif setelah implementasi backend selesai.';
+      });
+    } catch (e) {
+      if (job != null) {
+        await repo.updateJob(
+          job.copyWith(
+            id: id,
+            status: 'failed',
+            errorMessage: '$e',
+            progress: 0,
+            finishedAt: DateTime.now(),
+          ),
+        );
+      }
+      setState(() {
+        _message = 'Gagal: $e';
+        _error = true;
+      });
+    } finally {
+      if (mounted) setState(() => _running = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = _isProtect ? 'Proteksi PDF' : 'Buka/Penutup PDF';
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Proteksi atau buka PDF dengan password.'),
+          const SizedBox(height: 12),
+          DropTarget(
+            onDragEntered: (_) => setState(() => _dragging = true),
+            onDragExited: (_) => setState(() => _dragging = false),
+            onDragDone: _onDrop,
+            child: Container(
+              height: 80,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: _dragging
+                    ? Colors.teal.withValues(alpha: 0.08)
+                    : Colors.grey.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _dragging ? Colors.teal : Colors.grey.shade300,
+                ),
+              ),
+              child: Center(
+                child: Text(
+                  _file == null
+                      ? 'Drag & drop 1 PDF di sini atau klik Pilih File'
+                      : 'Dipilih: ${_file!.name} (${fmtBytes(_file!.bytes)})',
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.icon(
+                onPressed: _running ? null : _pick,
+                icon: const Icon(Icons.lock),
+                label: const Text('Pilih File PDF'),
+              ),
+              CheckboxListTile(
+                title: const Text('Proteksi (membuat file baru)'),
+                value: _isProtect,
+                onChanged: _running ? null : (v) => setState(() => _isProtect = v!),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+              CheckboxListTile(
+                title: const Text('Buka/Unlock'),
+                value: !_isProtect,
+                onChanged: _running ? null : (v) => setState(() => _isProtect = !v!),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+              SizedBox(
+                width: 220,
+                child: TextField(
+                  controller: _passwordCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Password',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              DropdownButton<String>(
+                value: _permission,
+                onChanged: _running ? null : (v) => setState(() => _permission = v ?? _permission),
+                items: const [
+                  DropdownMenuItem(value: 'print|copy', child: Text('Print + Copy')),
+                  DropdownMenuItem(value: 'print', child: Text('Print saja')),
+                  DropdownMenuItem(value: 'copy', child: Text('Copy saja')),
+                  DropdownMenuItem(value: 'none', child: Text('Tanpa batas')),
+                ],
+              ),
+              FilledButton.icon(
+                onPressed: _running || _file == null || _passwordCtrl.text.trim().isEmpty
+                    ? null
+                    : _run,
+                icon: Icon(_isProtect ? Icons.lock : Icons.lock_open),
+                label: Text(_isProtect ? 'Proteksi' : 'Buka'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (_running) const LinearProgressIndicator(),
+          if (_message != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    _error
+                        ? Icons.error_outline
+                        : (_pending
+                            ? Icons.hourglass_bottom
+                            : Icons.check_circle_outline),
+                    color: _error
+                        ? Colors.red
+                        : (_pending ? Colors.orange : Colors.green[800]),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _message!,
+                      style: TextStyle(
+                        color: _error
+                            ? Colors.red
+                            : (_pending ? Colors.orange : Colors.green[800]),
+                      ),
+                    ),
+                  ),
+                  if (!_error && _outPath != null)
+                    TextButton(
+                      onPressed: () => OpenFilex.open(_outPath!),
+                      child: const Text('Buka file'),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class ImagePdfTool extends StatefulWidget {
+  const ImagePdfTool({super.key});
+  @override
+  State<ImagePdfTool> createState() => _ImagePdfToolState();
+}
+
+class _ImagePdfToolState extends State<ImagePdfTool> {
+  List<FileItem> _images = [];
+  bool _dragging = false;
+  bool _running = false;
+  String? _message;
+  bool _error = false;
+  bool _pending = false;
+  String? _outPath;
+  final _formatCtrl = DropdownButtonFormField<String>(
+    value: 'PNG',
+    decoration: const InputDecoration(
+      labelText: 'Format output',
+      border: OutlineInputBorder(),
+      isDense: true,
+    ),
+    items: const [
+      DropdownMenuItem(value: 'PNG', child: Text('PNG')),
+      DropdownMenuItem(value: 'JPG', child: Text('JPG')),
+      DropdownMenuItem(value: 'WEBP', child: Text('WEBP')),
+    ],
+  );
+  final _dpiCtrl = TextEditingController(text: '150');
+  final _pageRangeCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _dpiCtrl.dispose();
+    _pageRangeCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickImages() async {
+    // shell UI basic: file picker multi-image via desktop_drop/file_picker
+    // (tidak di-wire ke backend masa depan, hanya shell preview)
+    setState(() {
+      _message = 'Pilih gambar (fungsi shell, belum di-wire ke backend)';
+      _error = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Konversi gambar↔PDF (shell UI, backend menunggu).'),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: _running ? null : _pickImages,
+                icon: const Icon(Icons.upload_file),
+                label: const Text('Pilih Gambar'),
+              ),
+              DropdownButtonFormField<String>(
+                value: _formatCtrl.value.value,
+                onChanged: _running ? null : (v) => setState(() => _formatCtrl.value = _formatCtrl.value.copyWith(value: v)),
+                decoration: const InputDecoration(
+                  labelText: 'Format',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'PNG', child: Text('PNG')),
+                  DropdownMenuItem(value: 'JPG', child: Text('JPG')),
+                  DropdownMenuItem(value: 'WEBP', child: Text('WEBP')),
+                ],
+              ),
+              SizedBox(
+                width: 80,
+                child: TextField(
+                  controller: _dpiCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'DPI',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 150,
+                child: TextField(
+                  controller: _pageRangeCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Halaman (opsional)',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (_running) const LinearProgressIndicator(),
+          if (_message != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    _error ? Icons.error_outline : Icons.info,
+                    color: _error ? Colors.red : Colors.blue[800],
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _message!,
+                      style: TextStyle(color: _error ? Colors.red : Colors.blue[800]),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}

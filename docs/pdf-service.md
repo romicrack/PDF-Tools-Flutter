@@ -27,6 +27,10 @@ abstract class PdfService {
   Future<PdfOperationResult> rotate(RotateRequest request);
   Future<PdfOperationResult> compress(CompressRequest request);
   Future<PdfOperationResult> convertToDocx(ConvertToDocxRequest request);
+  Future<PdfOperationResult> watermark(WatermarkRequest request);
+  Future<PdfOperationResult> addPageNumbers(PageNumberRequest request);
+  Future<PdfOperationResult> protect(EncryptRequest request);
+  Future<PdfOperationResult> unlock(UnlockRequest request);
   Future<PdfDocumentInfo> getInfo(String filePath);
 }
 ```
